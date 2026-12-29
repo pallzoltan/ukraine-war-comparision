@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ukraine occupation — compare two dates</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js"></script>
+<script src="occupation.js"></script>
+<style>
+  :root { --a: #2563eb; --b: #7f1d1d; --gain: #dc2626; --lost: #16a34a; --unk: #a8a29e; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 14px/1.4 system-ui, -apple-system, sans-serif; color: #1c1917; }
+  #map { position: absolute; inset: 0; }
+  .panel {
+    position: absolute; z-index: 1000; top: 12px; left: 12px; width: 330px; max-height: calc(100% - 24px); overflow: auto;
+    background: rgba(255,255,255,.96); border-radius: 10px; box-shadow: 0 4px 20px rgba(0,0,0,.18); padding: 14px 16px;
+  }
+  h1 { font-size: 16px; margin: 0 0 10px; }
+  .row { display: grid; grid-template-columns: 62px 1fr; gap: 6px; align-items: center; margin-bottom: 4px; }
+  .row label { font-weight: 600; }
+  .snap { font-size: 12px; color: #57534e; margin: 0 0 10px 68px; min-height: 16px; }
+  input[type=date] { width: 100%; padding: 5px 6px; font: inherit; border: 1px solid #d6d3d1; border-radius: 6px; }
+  .presets { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 12px; }
+  button { font: inherit; font-size: 12px; padding: 3px 8px; border: 1px solid #d6d3d1; background: #fafaf9; border-radius: 6px; cursor: pointer; }
+  button:hover { background: #f5f5f4; }
+  .stats { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; padding: 10px 0; border-top: 1px solid #e7e5e4; border-bottom: 1px solid #e7e5e4; font-variant-numeric: tabular-nums; }
+  .stats .v { text-align: right; font-weight: 600; }
+  .net { font-size: 15px; }
+  .layers { margin-top: 10px; display: grid; gap: 4px; }
+  .layers label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+  .sw { width: 16px; height: 12px; border-radius: 2px; display: inline-block; flex: none; }
+  .opacity { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
+  .opacity input { flex: 1; }
+  .status { font-size: 12px; color: #57534e; margin-top: 8px; min-height: 16px; }
+  .status.err { color: #b91c1c; }
+  .src { font-size: 11px; color: #78716c; margin-top: 10px; }
+  .src a { color: inherit; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="panel">
+  <h1>Ukraine occupation: compare two dates</h1>
+
+  <div class="row"><label for="dA" style="color:var(--a)">Date A</label><input type="date" id="dA"></div>
+  <div class="snap" id="snapA"></div>
+  <div class="row"><label for="dB" style="color:var(--b)">Date B</label><input type="date" id="dB"></div>
+  <div class="snap" id="snapB"></div>
+
+  <div class="presets">
+    <span style="font-size:12px;color:#78716c;align-self:center">A = B −</span>
+    <button data-days="7">1 week</button>
+    <button data-days="30">1 month</button>
+    <button data-days="91">3 months</button>
+    <button data-days="365">1 year</button>
+    <button data-start>Apr 2022</button>
+    <button id="swap" title="Swap A and B">⇄ swap</button>
+  </div>
+
+  <div class="stats">
+    <span>Occupied on A</span><span class="v" id="sA">–</span>
+    <span>Occupied on B</span><span class="v" id="sB">–</span>
+    <span style="color:var(--gain)">Newly occupied (A→B)</span><span class="v" id="sG">–</span>
+    <span style="color:var(--lost)">Liberated / lost by RU</span><span class="v" id="sL">–</span>
+    <span class="net">Net change</span><span class="v net" id="sN">–</span>
+  </div>
+
+  <div class="layers">
+    <label><input type="checkbox" data-layer="B" checked><span class="sw" style="background:var(--b);opacity:.45"></span>Occupied on B</label>
+    <label><input type="checkbox" data-layer="A" checked><span class="sw" style="border:2px dashed var(--a)"></span>Front line on A (outline)</label>
+    <label><input type="checkbox" data-layer="gained" checked><span class="sw" style="background:var(--gain)"></span>Newly occupied between A and B</label>
+    <label><input type="checkbox" data-layer="lost" checked><span class="sw" style="background:var(--lost)"></span>Occupied on A, not on B</label>
+    <label><input type="checkbox" data-layer="unknown"><span class="sw" style="background:var(--unk)"></span>Contested / unknown status on B</label>
+  </div>
+  <div class="opacity"><span>B fill</span><input type="range" id="op" min="0" max="0.8" step="0.05" value="0.35"></div>
+
+  <div class="status" id="status">Loading snapshot list…</div>
+  <div class="src">
+    Data: <a href="https://deepstatemap.live" target="_blank" rel="noopener">DeepStateMap</a> public history snapshots (from Apr 2022).
+    Each date uses the latest snapshot published on or before it. Changes under 1 km² are ignored as redraw noise.
+  </div>
+</div>
+
+<script>
+(async function () {
+  const API = "https://deepstatemap.live/api/history";
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n) => Math.round(n).toLocaleString("en-US") + " km²";
+  const signed = (n) => (n > 0 ? "+" : n < 0 ? "−" : "") + Math.abs(Math.round(n)).toLocaleString("en-US") + " km²";
+  const iso = (d) => d.toISOString().slice(0, 10);
+
+  const map = L.map("map", { zoomControl: false, preferCanvas: true }).setView([48.3, 35.5], 6);
+  L.control.zoom({ position: "topright" }).addTo(map);
+  const esri = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/";
+  L.tileLayer(esri + "World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
+    attribution: 'Basemap &copy; Esri | Frontlines: <a href="https://deepstatemap.live">DeepStateMap</a>', maxZoom: 16,
+  }).addTo(map);
+  map.createPane("labels"); map.getPane("labels").style.zIndex = 450; map.getPane("labels").style.pointerEvents = "none";
+  L.tileLayer(esri + "World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}", { pane: "labels", maxZoom: 16 }).addTo(map);
+
+  const styles = {
+    B: () => ({ color: "#7f1d1d", weight: 1, fillColor: "#7f1d1d", fillOpacity: +$("op").value }),
+    A: () => ({ color: "#2563eb", weight: 2, dashArray: "6 4", fill: false }),
+    gained: () => ({ color: "#dc2626", weight: 1, fillColor: "#dc2626", fillOpacity: 0.75 }),
+    lost: () => ({ color: "#16a34a", weight: 1, fillColor: "#16a34a", fillOpacity: 0.75 }),
+    unknown: () => ({ color: "#78716c", weight: 1, fillColor: "#a8a29e", fillOpacity: 0.5 }),
+  };
+  const order = ["unknown", "B", "lost", "gained", "A"];
+  const layers = {};
+  for (const k of order) layers[k] = L.geoJSON(null, { style: styles[k], interactive: false });
+  const visible = (k) => document.querySelector(`[data-layer="${k}"]`).checked;
+  function redrawOrder() {
+    for (const k of order) {
+      map.removeLayer(layers[k]);
+      if (visible(k)) layers[k].addTo(map);
+    }
+  }
+
+  // Snapshot index
+  let snaps;
+  try {
+    const r = await fetch(API + "/public");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    snaps = (await r.json())
+      .map((h) => ({ id: h.id, t: new Date(h.createdAt) }))
+      .sort((a, b) => a.t - b.t);
+  } catch (e) {
+    $("status").textContent = "Could not load the DeepStateMap snapshot list (" + e.message + ").";
+    $("status").className = "status err";
+    return;
+  }
+  const first = snaps[0].t, last = snaps[snaps.length - 1].t;
+  for (const id of ["dA", "dB"]) { $(id).min = iso(first); $(id).max = iso(new Date()); }
+
+  function snapshotFor(dateStr) {
+    const end = new Date(dateStr + "T23:59:59Z");
+    let lo = 0, hi = snaps.length - 1, best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (snaps[mid].t <= end) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return snaps[best];
+  }
+
+  const cache = new Map();
+  function loadSnapshot(snap) {
+    if (!cache.has(snap.id)) {
+      cache.set(snap.id, fetch(`${API}/${snap.id}/geojson`)
+        .then((r) => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+        .then((g) => Occupation.extract(g))
+        .catch((e) => { cache.delete(snap.id); throw e; }));
+    }
+    return cache.get(snap.id);
+  }
+
+  // Initial dates: URL hash (#a=YYYY-MM-DD&b=YYYY-MM-DD) or B = latest, A = B − 1 year
+  const hp = new URLSearchParams(location.hash.slice(1));
+  const shift = (dateStr, days) => {
+    const d = new Date(dateStr + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() - days);
+    return iso(d < first ? first : d);
+  };
+  $("dB").value = hp.get("b") || iso(last);
+  $("dA").value = hp.get("a") || shift($("dB").value, 365);
+
+  let runId = 0;
+  async function update() {
+    const my = ++runId;
+    const a = $("dA").value, b = $("dB").value;
+    if (!a || !b) return;
+    window.history.replaceState(null, "", `#a=${a}&b=${b}`);
+    const sa = snapshotFor(a), sb = snapshotFor(b);
+    const label = (s) => "Snapshot: " + s.t.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" });
+    $("snapA").textContent = label(sa);
+    $("snapB").textContent = label(sb);
+    $("status").className = "status";
+    $("status").textContent = "Loading snapshots…";
+    let A, B;
+    try {
+      [A, B] = await Promise.all([loadSnapshot(sa), loadSnapshot(sb)]);
+    } catch (e) {
+      if (my !== runId) return;
+      $("status").textContent = "Failed to load a snapshot (" + e.message + ").";
+      $("status").className = "status err";
+      return;
+    }
+    if (my !== runId) return;
+    $("status").textContent = "Computing difference…";
+    await new Promise(requestAnimationFrame);
+    const c = Occupation.compare(A, B, 1);
+    if (my !== runId) return;
+
+    const set = (k, f) => { layers[k].clearLayers(); if (f) layers[k].addData(f); };
+    set("A", A.occupied); set("B", B.occupied); set("gained", c.gained); set("lost", c.lost); set("unknown", B.unknown);
+    redrawOrder();
+
+    $("sA").textContent = fmt(c.areaA);
+    $("sB").textContent = fmt(c.areaB);
+    $("sG").textContent = fmt(c.gainedKm2);
+    $("sL").textContent = fmt(c.lostKm2);
+    $("sN").textContent = signed(c.areaB - c.areaA);
+    $("sN").style.color = c.areaB > c.areaA ? "var(--gain)" : c.areaB < c.areaA ? "var(--lost)" : "";
+    $("status").textContent = sa.id === sb.id ? "Both dates resolve to the same snapshot." : "";
+  }
+
+  $("dA").addEventListener("change", update);
+  $("dB").addEventListener("change", update);
+  document.querySelectorAll("[data-days]").forEach((btn) => btn.addEventListener("click", () => {
+    $("dA").value = shift($("dB").value, +btn.dataset.days); update();
+  }));
+  document.querySelector("[data-start]").addEventListener("click", () => { $("dA").value = iso(first); update(); });
+  $("swap").addEventListener("click", () => { [$("dA").value, $("dB").value] = [$("dB").value, $("dA").value]; update(); });
+  document.querySelectorAll("[data-layer]").forEach((cb) => cb.addEventListener("change", redrawOrder));
+  $("op").addEventListener("input", () => layers.B.setStyle(styles.B()));
+
+  update();
+})();
+</script>
+</body>
+</html>
